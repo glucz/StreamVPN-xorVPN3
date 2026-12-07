@@ -1,0 +1,38 @@
+// Version info shown in file properties, SmartScreen and antivirus consoles.
+// The version comes from tools/versions.env (WINDOWS_APP_VERSION) through
+// CMake (-DSTREAMVPN_VERSION, see CMakeLists.txt); dev builds say 0.0.0.
+#include <winver.h>
+
+#ifndef SVPN_VMAJ
+#define SVPN_VMAJ 0
+#define SVPN_VMIN 0
+#define SVPN_VPAT 0
+#define SVPN_VSTR "0.0.0"
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION SVPN_VMAJ,SVPN_VMIN,SVPN_VPAT,0
+ PRODUCTVERSION SVPN_VMAJ,SVPN_VMIN,SVPN_VPAT,0
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "My Expat Network Limited"
+      VALUE "FileDescription", "StreamVPN Pro tunnel service"
+      VALUE "FileVersion", SVPN_VSTR
+      VALUE "InternalName", "streamvpn-tunnel"
+      VALUE "LegalCopyright", "Copyright (C) 2021-2026 My Expat Network Limited and StreamVPN VPN Solutions LLC"
+      VALUE "OriginalFilename", "streamvpn-tunnel.exe"
+      VALUE "ProductName", "StreamVPN Pro"
+      VALUE "ProductVersion", SVPN_VSTR
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

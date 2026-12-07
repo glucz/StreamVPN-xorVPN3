@@ -1,0 +1,5 @@
+{
+  "name": "streamvpn-tunnel",
+  "version-string": "1.0.0",
+  "dependencies": ["jsoncpp", "asio", "fmt", "lz4", "openssl", "tap-windows6", "xxhash", "pkgconf"]
+}

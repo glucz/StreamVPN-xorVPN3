@@ -1,0 +1,602 @@
+diff --git a/openvpn/client/cliopt.hpp b/openvpn/client/cliopt.hpp
+index 3cca5e4..d942550 100644
+--- a/openvpn/client/cliopt.hpp
++++ b/openvpn/client/cliopt.hpp
+@@ -255,8 +255,15 @@ class ClientOptions : public RC<thread_unsafe_refcount>
+                                                              !config.clientconf.enableNonPreferredDCAlgorithms,
+                                                              config.clientconf.enableLegacyAlgorithms);
+ 
++        // StreamVPN XOR scramble: parse "scramble ..." (wire-compatible with
++        // OpenVPN 2.x scramble servers). The transform lives in the userspace transport
++        // path, so kernel data-channel offload must be disabled when active.
++        xor_scramble = XorScramble::maybe_parse(opt);
++        if (xor_scramble)
++            OPENVPN_LOG("XOR scramble enabled (method=" << static_cast<int>(xor_scramble->method_value()) << "); data channel offload disabled");
++
+ #if (defined(ENABLE_KOVPN) || defined(ENABLE_OVPNDCO) || defined(ENABLE_OVPNDCOWIN)) && !defined(OPENVPN_FORCE_TUN_NULL) && !defined(OPENVPN_EXTERNAL_TUN_FACTORY)
+-        if (config.clientconf.dco)
++        if (config.clientconf.dco && !xor_scramble)
+ #if defined(USE_TUN_BUILDER)
+             dco = DCOTransport::new_controller(config.builder);
+ #else
+@@ -1411,6 +1418,7 @@ class ClientOptions : public RC<thread_unsafe_refcount>
+                 udpconf->stats = cli_stats;
+                 udpconf->socket_protect = socket_protect;
+                 udpconf->server_addr_float = server_addr_float;
++                udpconf->xor_scramble = xor_scramble;
+ #ifdef OPENVPN_GREMLIN
+                 udpconf->gremlin_config = gremlin_config;
+ #endif
+@@ -1428,6 +1436,7 @@ class ClientOptions : public RC<thread_unsafe_refcount>
+                 tcpconf->frame = frame;
+                 tcpconf->stats = cli_stats;
+                 tcpconf->socket_protect = socket_protect;
++                tcpconf->xor_scramble = xor_scramble;
+ #ifdef OPENVPN_TLS_LINK
+                 if (transport_protocol.is_tls())
+                     tcpconf->use_tls = true;
+@@ -1447,6 +1456,8 @@ class ClientOptions : public RC<thread_unsafe_refcount>
+     // General client options.
+     ClientConfigParsed clientconf;
+ 
++    XorScramble::Ptr xor_scramble; // StreamVPN XOR scramble (see xorscramble.hpp)
++
+     Time now_; // current time
+     StrongRandomAPI::Ptr rng;
+     RandomAPI::Ptr prng;
+diff --git a/openvpn/transport/client/tcpcli.hpp b/openvpn/transport/client/tcpcli.hpp
+index 78dbf01..61aff55 100644
+--- a/openvpn/transport/client/tcpcli.hpp
++++ b/openvpn/transport/client/tcpcli.hpp
+@@ -24,6 +24,7 @@
+ #endif
+ #include <openvpn/transport/client/transbase.hpp>
+ #include <openvpn/transport/socket_protect.hpp>
++#include <openvpn/transport/xorscramble.hpp>
+ #include <openvpn/client/remotelist.hpp>
+ 
+ namespace openvpn::TCPTransport {
+@@ -40,6 +41,8 @@ class ClientConfig : public TransportClientFactory
+ 
+     SocketProtect *socket_protect;
+ 
++    XorScramble::Ptr xor_scramble;
++
+ #ifdef OPENVPN_TLS_LINK
+     bool use_tls = false;
+     std::string tls_ca;
+@@ -349,12 +352,15 @@ class Client : public TransportClient, AsyncResolvableTCP
+                 }
+                 else
+ #endif
++                {
+                     impl.reset(new LinkImpl(this,
+                                             socket,
+                                             0, // send_queue_max_size is unlimited because we regulate size in cliproto.hpp
+                                             config->free_list_max_size,
+                                             (*config->frame)[Frame::READ_LINK_TCP],
+                                             config->stats));
++                    impl->set_xor_scramble(config->xor_scramble);
++                }
+ 
+ #ifdef OPENVPN_GREMLIN
+                 impl->gremlin_config(io_context, config->gremlin_config);
+diff --git a/openvpn/transport/client/udpcli.hpp b/openvpn/transport/client/udpcli.hpp
+index e753646..e94cd3e 100644
+--- a/openvpn/transport/client/udpcli.hpp
++++ b/openvpn/transport/client/udpcli.hpp
+@@ -24,6 +24,7 @@
+ #include <openvpn/transport/udplink.hpp>
+ #include <openvpn/transport/client/transbase.hpp>
+ #include <openvpn/transport/socket_protect.hpp>
++#include <openvpn/transport/xorscramble.hpp>
+ #include <openvpn/client/remotelist.hpp>
+ 
+ namespace openvpn::UDPTransport {
+@@ -42,6 +43,8 @@ class ClientConfig : public TransportClientFactory
+ 
+     SocketProtect *socket_protect;
+ 
++    XorScramble::Ptr xor_scramble;
++
+ #ifdef OPENVPN_GREMLIN
+     Gremlin::Config::Ptr gremlin_config;
+ #endif
+@@ -310,6 +313,7 @@ class Client : public TransportClient, AsyncResolvableUDP
+                                         socket,
+                                         (*config->frame)[Frame::READ_LINK_UDP],
+                                         config->stats));
++                impl->set_xor_scramble(config->xor_scramble);
+ #ifdef OPENVPN_GREMLIN
+                 impl->gremlin_config(io_context, config->gremlin_config);
+ #endif
+diff --git a/openvpn/transport/tcplinkbase.hpp b/openvpn/transport/tcplinkbase.hpp
+index 351cf99..08756fe 100644
+--- a/openvpn/transport/tcplinkbase.hpp
++++ b/openvpn/transport/tcplinkbase.hpp
+@@ -7,6 +7,7 @@
+ #include <openvpn/buffer/buffer.hpp>
+ #include <openvpn/common/rc.hpp>
+ #include <openvpn/io/io.hpp>
++#include <openvpn/transport/xorscramble.hpp>
+ 
+ #ifdef OPENVPN_GREMLIN
+ #include <openvpn/transport/gremlin.hpp>
+@@ -38,6 +39,13 @@ class LinkBase : public RC<thread_unsafe_refcount>
+     virtual void set_raw_mode(const bool mode) = 0;
+     virtual void start() = 0;
+     virtual void stop() = 0;
++
++    // StreamVPN XOR scramble: default no-op; overridden by TCPLinkCommon.
++    // (TLS links intentionally keep the no-op — scramble targets plain
++    // OpenVPN-over-TCP, as spoken by OpenVPN 2.x scramble servers.)
++    virtual void set_xor_scramble(const XorScramble::Ptr &)
++    {
++    }
+ #ifdef OPENVPN_GREMLIN
+     virtual void gremlin_config(openvpn_io::io_context &io_context,
+                                 const Gremlin::Config::Ptr &config) = 0;
+diff --git a/openvpn/transport/tcplinkcommon.hpp b/openvpn/transport/tcplinkcommon.hpp
+index d309c94..f0bb6d0 100644
+--- a/openvpn/transport/tcplinkcommon.hpp
++++ b/openvpn/transport/tcplinkcommon.hpp
+@@ -22,6 +22,7 @@
+ #include <openvpn/transport/tcplinkbase.hpp>
+ #include <openvpn/transport/pktstream.hpp>
+ #include <openvpn/transport/mutate.hpp>
++#include <openvpn/transport/xorscramble.hpp>
+ 
+ #ifdef OPENVPN_GREMLIN
+ #include <openvpn/transport/gremlin.hpp>
+@@ -85,6 +86,15 @@ class LinkCommon : public LinkBase
+         mutate = mutate_arg;
+     }
+ 
++    // StreamVPN XOR scramble: per-packet transform, applied in OpenVPN packet
++    // mode only — before prepend_size on send, after pktstream extraction on
++    // recv — so the 2-byte length prefix stays plaintext, matching servers
++    // that use the OpenVPN 2.x XOR scramble wire format (see xorscramble.hpp).
++    void set_xor_scramble(const XorScramble::Ptr &xs) override
++    {
++        xor_scramble = xs;
++    }
++
+     bool send_queue_empty() const
+     {
+         return send_queue_size() == 0;
+@@ -160,6 +170,8 @@ class LinkCommon : public LinkBase
+         buf->swap(b);
+         if (!is_raw_mode_write())
+         {
++            if (xor_scramble)
++                xor_scramble->transform_send(*buf);
+             OpenVPNPacketStream::prepend_size(*buf);
+         }
+         if (mutate)
+@@ -411,6 +423,8 @@ class LinkCommon : public LinkBase
+             if (pktstream.ready())
+             {
+                 pktstream.get(pkt);
++                if (xor_scramble)
++                    xor_scramble->transform_recv(pkt);
+ #ifdef OPENVPN_GREMLIN
+                 if (gremlin)
+                     requeue = gremlin_recv(pkt);
+@@ -464,6 +478,7 @@ class LinkCommon : public LinkBase
+     Queue free_list; // recycled free buffers for send queue
+     OpenVPNPacketStream pktstream;
+     TransportMutateStream::Ptr mutate;
++    XorScramble::Ptr xor_scramble;
+     bool raw_mode_read;
+     bool raw_mode_write;
+     bool halt = false;
+diff --git a/openvpn/transport/udplink.hpp b/openvpn/transport/udplink.hpp
+index b9bdd5e..52a0fcb 100644
+--- a/openvpn/transport/udplink.hpp
++++ b/openvpn/transport/udplink.hpp
+@@ -22,6 +22,7 @@
+ #include <openvpn/common/rc.hpp>
+ #include <openvpn/frame/frame.hpp>
+ #include <openvpn/log/sessionstats.hpp>
++#include <openvpn/transport/xorscramble.hpp>
+ 
+ #ifdef OPENVPN_GREMLIN
+ #include <openvpn/transport/gremlin.hpp>
+@@ -83,10 +84,30 @@ class UDPLink : public RC<thread_unsafe_refcount>
+     }
+ #endif
+ 
++    // StreamVPN XOR scramble: install per-packet transform (see xorscramble.hpp)
++    void set_xor_scramble(const XorScramble::Ptr &xs)
++    {
++        xor_scramble = xs;
++    }
++
+     // Returns 0 on success, or a system error code on error.
+     // May also return SEND_PARTIAL or SEND_SOCKET_HALTED.
+     int send(const Buffer &buf, const AsioEndpoint *endpoint)
+     {
++        if (xor_scramble)
++        {
++            // transform operates in place; preserve caller's buffer
++            BufferAllocated scrambled(buf);
++            xor_scramble->transform_send(scrambled);
++#ifdef OPENVPN_GREMLIN
++            if (gremlin)
++            {
++                gremlin_send(scrambled, endpoint);
++                return 0;
++            }
++#endif
++            return do_send(scrambled, endpoint);
++        }
+ #ifdef OPENVPN_GREMLIN
+         if (gremlin)
+         {
+@@ -153,6 +174,8 @@ class UDPLink : public RC<thread_unsafe_refcount>
+                 {
+                     OPENVPN_LOG_UDPLINK_VERBOSE("UDP[" << bytes_recvd << "] from " << pfp->sender_endpoint);
+                     pfp->buf.set_size(bytes_recvd);
++                    if (xor_scramble)
++                        xor_scramble->transform_recv(pfp->buf);
+                     stats->inc_stat(SessionStats::BYTES_IN, bytes_recvd);
+                     stats->inc_stat(SessionStats::PACKETS_IN, 1);
+ #ifdef OPENVPN_GREMLIN
+@@ -231,6 +254,7 @@ class UDPLink : public RC<thread_unsafe_refcount>
+     ReadHandler read_handler;
+     Frame::Context frame_context;
+     SessionStats::Ptr stats;
++    XorScramble::Ptr xor_scramble;
+ 
+ #ifdef OPENVPN_GREMLIN
+     std::unique_ptr<Gremlin::SendRecvQueue> gremlin;
+diff --git a/openvpn/transport/xorscramble.hpp b/openvpn/transport/xorscramble.hpp
+new file mode 100644
+index 0000000..9cf52b5
+--- /dev/null
++++ b/openvpn/transport/xorscramble.hpp
+@@ -0,0 +1,171 @@
++//    StreamVPN XOR scramble port for OpenVPN 3
++//
++//    Original clean-room implementation, for the OpenVPN 3 transport layer,
++//    of the XOR "scramble" obfuscation wire format used by OpenVPN 2.x
++//    servers. Written from the format's behavioural description; on the wire
++//    it is byte-for-byte compatible with such servers:
++//
++//      scramble xormask <str>   b[i] ^= str[i % len]
++//      scramble xorptrpos       b[i] ^= (i+1)
++//      scramble reverse         first byte kept, remainder reversed
++//      scramble obfuscate <str> send: ptrpos, reverse, ptrpos, mask
++//                               recv: mask, ptrpos, reverse, ptrpos
++//
++//    The transform applies per OpenVPN packet: the whole datagram on UDP; on
++//    TCP the de-framed packet only (the 2-byte length prefix stays plaintext),
++//    matching where OpenVPN 2.x scramble servers apply it.
++//
++//    NOTE: scramble is incompatible with kernel data-channel offload (DCO);
++//    cliopt.hpp disables DCO when scramble is active.
++//
++//    SPDX-License-Identifier: AGPL-3.0-only
++
++#ifndef OPENVPN_TRANSPORT_XORSCRAMBLE_H
++#define OPENVPN_TRANSPORT_XORSCRAMBLE_H
++
++#include <algorithm>
++#include <string>
++
++#include <openvpn/common/rc.hpp>
++#include <openvpn/common/exception.hpp>
++#include <openvpn/buffer/buffer.hpp>
++#include <openvpn/common/options.hpp>
++
++namespace openvpn {
++
++class XorScramble : public RC<thread_unsafe_refcount>
++{
++  public:
++    using Ptr = RCPtr<XorScramble>;
++
++    OPENVPN_EXCEPTION(xor_scramble_error);
++
++    enum Method
++    {
++        NONE = 0,
++        XORMASK = 1,
++        XORPTRPOS = 2,
++        REVERSE = 3,
++        OBFUSCATE = 4,
++    };
++
++    XorScramble(const Method method_arg, std::string mask_arg)
++        : method(method_arg), mask(std::move(mask_arg))
++    {
++    }
++
++    // Parse "scramble ..." from the profile's option list.
++    // Returns nullptr if no scramble directive is present.
++    // Accessing the option marks it as touched, so cliopt's
++    // unused-options check will not flag it.
++    static Ptr maybe_parse(const OptionList &opt)
++    {
++        const Option *o = opt.get_ptr("scramble");
++        if (!o)
++            return Ptr();
++        o->touch();
++        const std::string &kw = o->get(1, 256);
++        if (kw == "xormask")
++            return Ptr(new XorScramble(XORMASK, o->get(2, 256)));
++        if (kw == "xorptrpos")
++            return Ptr(new XorScramble(XORPTRPOS, ""));
++        if (kw == "reverse")
++            return Ptr(new XorScramble(REVERSE, ""));
++        if (kw == "obfuscate")
++            return Ptr(new XorScramble(OBFUSCATE, o->get(2, 256)));
++        // 2.x-compatible: a single unrecognized argument means xormask with that key
++        if (o->size() == 2)
++            return Ptr(new XorScramble(XORMASK, kw));
++        throw xor_scramble_error("unrecognized scramble method");
++    }
++
++    void transform_send(Buffer &buf) const
++    {
++        switch (method)
++        {
++        case NONE:
++            break;
++        case XORMASK:
++            buffer_mask(buf);
++            break;
++        case XORPTRPOS:
++            buffer_xorptrpos(buf);
++            break;
++        case REVERSE:
++            buffer_reverse(buf);
++            break;
++        case OBFUSCATE:
++            buffer_xorptrpos(buf);
++            buffer_reverse(buf);
++            buffer_xorptrpos(buf);
++            buffer_mask(buf);
++            break;
++        }
++    }
++
++    void transform_recv(Buffer &buf) const
++    {
++        switch (method)
++        {
++        case NONE:
++            break;
++        case XORMASK:
++            buffer_mask(buf);
++            break;
++        case XORPTRPOS:
++            buffer_xorptrpos(buf);
++            break;
++        case REVERSE:
++            buffer_reverse(buf);
++            break;
++        case OBFUSCATE:
++            buffer_mask(buf);
++            buffer_xorptrpos(buf);
++            buffer_reverse(buf);
++            buffer_xorptrpos(buf);
++            break;
++        }
++    }
++
++    Method method_value() const
++    {
++        return method;
++    }
++
++  private:
++    // b[i] ^= mask[i % masklen]
++    void buffer_mask(Buffer &buf) const
++    {
++        const size_t masklen = mask.size();
++        if (masklen > 0)
++        {
++            std::uint8_t *b = buf.data();
++            const size_t len = buf.size();
++            for (size_t i = 0; i < len; ++i)
++                b[i] ^= static_cast<std::uint8_t>(mask[i % masklen]);
++        }
++    }
++
++    // b[i] ^= (i+1)
++    static void buffer_xorptrpos(Buffer &buf)
++    {
++        std::uint8_t *b = buf.data();
++        const size_t len = buf.size();
++        for (size_t i = 0; i < len; ++i)
++            b[i] ^= static_cast<std::uint8_t>(i + 1);
++    }
++
++    // keep first byte, reverse the remainder: 'abcde' -> 'aedcb'
++    static void buffer_reverse(Buffer &buf)
++    {
++        if (buf.size() > 2)
++            std::reverse(buf.data() + 1, buf.data() + buf.size());
++    }
++
++    Method method;
++    std::string mask;
++};
++
++} // namespace openvpn
++
++#endif // OPENVPN_TRANSPORT_XORSCRAMBLE_H
+diff --git a/test/unittests/CMakeLists.txt b/test/unittests/CMakeLists.txt
+index c7bf085..7e2b674 100644
+--- a/test/unittests/CMakeLists.txt
++++ b/test/unittests/CMakeLists.txt
+@@ -91,6 +91,7 @@ add_executable(coreUnitTests
+         test_string.cpp
+         test_buffer.cpp
+         test_proto.cpp
++        test_xorscramble.cpp
+ )
+ 
+ # The compile flags for test_proto.cpp, prefixed with PROTO_ to avoid collision with other defines
+diff --git a/test/unittests/test_xorscramble.cpp b/test/unittests/test_xorscramble.cpp
+new file mode 100644
+index 0000000..a441cf5
+--- /dev/null
++++ b/test/unittests/test_xorscramble.cpp
+@@ -0,0 +1,155 @@
++//    StreamVPN XOR scramble port — unit tests
++//
++//    Verifies byte-for-byte compatibility with the OpenVPN 2.x XOR scramble
++//    wire format. Known-answer vectors are hand-derived from the format's
++//    definition (see xorscramble.hpp).
++//
++//    SPDX-License-Identifier: AGPL-3.0-only
++
++#include "test_common.hpp"
++
++#include <cstring>
++#include <vector>
++
++#include <openvpn/buffer/buffer.hpp>
++#include <openvpn/common/options.hpp>
++#include <openvpn/transport/xorscramble.hpp>
++
++using namespace openvpn;
++
++namespace {
++
++BufferAllocated make_buf(const std::vector<std::uint8_t> &bytes)
++{
++    BufferAllocated buf(bytes.size() + 64, BufAllocFlags::CONSTRUCT_ZERO);
++    buf.reset_size();
++    for (auto b : bytes)
++        buf.push_back(b);
++    return buf;
++}
++
++std::vector<std::uint8_t> to_vec(const Buffer &buf)
++{
++    return std::vector<std::uint8_t>(buf.c_data(), buf.c_data() + buf.size());
++}
++
++XorScramble::Ptr parse_scramble(const std::string &directive)
++{
++    OptionList opt;
++    opt.parse_from_config("scramble " + directive, nullptr);
++    opt.update_map();
++    return XorScramble::maybe_parse(opt);
++}
++
++} // namespace
++
++// --- known-answer tests (hand-derived from the format definition) ----------
++
++TEST(XorScramble, xormask_known_answer)
++{
++    // mask "ab" = {0x61, 0x62}: b[i] ^= mask[i % 2]
++    auto xs = parse_scramble("xormask ab");
++    ASSERT_TRUE(xs);
++    auto buf = make_buf({0x00, 0x01, 0x02, 0x03});
++    xs->transform_send(buf);
++    EXPECT_EQ(to_vec(buf), (std::vector<std::uint8_t>{0x61, 0x63, 0x63, 0x61}));
++}
++
++TEST(XorScramble, xorptrpos_known_answer)
++{
++    // b[i] ^= (i+1)
++    auto xs = parse_scramble("xorptrpos");
++    ASSERT_TRUE(xs);
++    auto buf = make_buf({0x00, 0x00, 0x00, 0x00, 0xFF});
++    xs->transform_send(buf);
++    EXPECT_EQ(to_vec(buf), (std::vector<std::uint8_t>{0x01, 0x02, 0x03, 0x04, 0xFF ^ 0x05}));
++}
++
++TEST(XorScramble, reverse_known_answer)
++{
++    // first byte kept, remainder reversed: 'abcde' -> 'aedcb'
++    auto xs = parse_scramble("reverse");
++    ASSERT_TRUE(xs);
++    auto buf = make_buf({'a', 'b', 'c', 'd', 'e'});
++    xs->transform_send(buf);
++    EXPECT_EQ(to_vec(buf), (std::vector<std::uint8_t>{'a', 'e', 'd', 'c', 'b'}));
++}
++
++TEST(XorScramble, reverse_short_buffers_untouched)
++{
++    auto xs = parse_scramble("reverse");
++    for (const auto &v : {std::vector<std::uint8_t>{}, std::vector<std::uint8_t>{0x42}, std::vector<std::uint8_t>{0x42, 0x43}})
++    {
++        auto buf = make_buf(v);
++        xs->transform_send(buf);
++        EXPECT_EQ(to_vec(buf), v);
++    }
++}
++
++TEST(XorScramble, obfuscate_known_answer)
++{
++    // send order: xorptrpos, reverse, xorptrpos, mask   (2.x wire order)
++    // input {0x10, 0x20, 0x30}, mask "k" (0x6B):
++    //   ptrpos : {0x11, 0x22, 0x33}
++    //   reverse: {0x11, 0x33, 0x22}
++    //   ptrpos : {0x10, 0x31, 0x21}
++    //   mask   : {0x7B, 0x5A, 0x4A}
++    auto xs = parse_scramble("obfuscate k");
++    ASSERT_TRUE(xs);
++    auto buf = make_buf({0x10, 0x20, 0x30});
++    xs->transform_send(buf);
++    EXPECT_EQ(to_vec(buf), (std::vector<std::uint8_t>{0x7B, 0x5A, 0x4A}));
++}
++
++// --- round-trip tests (recv must invert send) --------------------------------
++
++TEST(XorScramble, round_trip_all_modes)
++{
++    const std::vector<std::string> directives = {
++        "xormask secretvpn",
++        "xorptrpos",
++        "reverse",
++        "obfuscate secretvpn"};
++
++    std::vector<std::uint8_t> payload(257);
++    for (size_t i = 0; i < payload.size(); ++i)
++        payload[i] = static_cast<std::uint8_t>((i * 7 + 13) & 0xFF);
++
++    for (const auto &d : directives)
++    {
++        auto xs = parse_scramble(d);
++        ASSERT_TRUE(xs) << d;
++        auto buf = make_buf(payload);
++        xs->transform_send(buf);
++        if (d != "xormask secretvpn" || true) // mask of len>0 always changes payload pattern above
++            EXPECT_NE(to_vec(buf), payload) << d << " (transform should alter payload)";
++        xs->transform_recv(buf);
++        EXPECT_EQ(to_vec(buf), payload) << d << " (recv must invert send)";
++    }
++}
++
++// --- option parsing ----------------------------------------------------------
++
++TEST(XorScramble, parse_no_directive_returns_null)
++{
++    OptionList opt;
++    opt.parse_from_config("verb 3", nullptr);
++    opt.update_map();
++    EXPECT_FALSE(XorScramble::maybe_parse(opt));
++}
++
++TEST(XorScramble, parse_bare_key_means_xormask)
++{
++    // 2.x-compatible: unrecognized single arg => xormask with that key
++    auto xs = parse_scramble("mysecret");
++    ASSERT_TRUE(xs);
++    EXPECT_EQ(xs->method_value(), XorScramble::XORMASK);
++}
++
++TEST(XorScramble, parse_methods)
++{
++    EXPECT_EQ(parse_scramble("xormask k")->method_value(), XorScramble::XORMASK);
++    EXPECT_EQ(parse_scramble("xorptrpos")->method_value(), XorScramble::XORPTRPOS);
++    EXPECT_EQ(parse_scramble("reverse")->method_value(), XorScramble::REVERSE);
++    EXPECT_EQ(parse_scramble("obfuscate k")->method_value(), XorScramble::OBFUSCATE);
++}
