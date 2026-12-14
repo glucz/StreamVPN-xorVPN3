@@ -41,6 +41,8 @@
 #include <cstdint> // for std::uint32_t
 #include <memory>
 #include <new>
+#include <algorithm> // StreamVPN adapter select
+#include <mutex>     // StreamVPN adapter select
 
 #include <tap-windows.h>
 
@@ -522,6 +524,53 @@ struct DeviceInstanceIdInterfaceList : public std::vector<DeviceInstanceIdInterf
 inline std::string tap_path(const TapNameGuidPair &tap)
 {
     return std::string(USERMODEDEVICEDIR) + tap.guid + std::string(TAP_WIN_SUFFIX);
+}
+
+// StreamVPN: restrict adapter selection to ONE adapter, identified by its
+// NetCfgInstanceId GUID ("{...}"). The host (the StreamVPN tunnel service) sets
+// it before each connect; empty = upstream behaviour (first openable adapter).
+// The driver is not involved: this only changes which existing adapter the
+// engine opens. Hosts check STREAMVPN_TAP_ADAPTER_SELECT at compile time so a
+// pristine engine checkout cannot silently fall back to "first adapter wins".
+#define STREAMVPN_TAP_ADAPTER_SELECT 1
+namespace streamvpn_detail {
+inline std::mutex &tap_guid_mutex()
+{
+    static std::mutex m;
+    return m;
+}
+inline std::string &tap_guid_value()
+{
+    static std::string g;
+    return g;
+}
+} // namespace streamvpn_detail
+
+inline void streamvpn_set_preferred_tap_guid(const std::string &guid)
+{
+    std::lock_guard<std::mutex> lk(streamvpn_detail::tap_guid_mutex());
+    streamvpn_detail::tap_guid_value() = guid;
+}
+
+inline std::string streamvpn_preferred_tap_guid()
+{
+    std::lock_guard<std::mutex> lk(streamvpn_detail::tap_guid_mutex());
+    return streamvpn_detail::tap_guid_value();
+}
+
+// Keep only the preferred adapter in the list (case-insensitive GUID match).
+// Returns false if a preference is set and the adapter is not in the list.
+inline bool streamvpn_filter_tap_list(TapNameGuidPairList &guids)
+{
+    const std::string pref = streamvpn_preferred_tap_guid();
+    if (pref.empty())
+        return true;
+    guids.erase(std::remove_if(guids.begin(),
+                               guids.end(),
+                               [&pref](const TapNameGuidPair &t)
+                               { return _stricmp(t.guid.c_str(), pref.c_str()) != 0; }),
+                guids.end());
+    return !guids.empty();
 }
 
 // open an available TAP adapter

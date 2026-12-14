@@ -99,6 +99,13 @@ class Setup : public SetupBase
 
         // enumerate available TAP adapters
         Util::TapNameGuidPairList guids(tun_type_);
+        // StreamVPN: open only the host's own adapter, never another product's.
+        if (tun_type_ == TapWindows6 && !Util::streamvpn_preferred_tap_guid().empty())
+        {
+            os << "StreamVPN: restricting to adapter " << Util::streamvpn_preferred_tap_guid() << "\n";
+            if (!Util::streamvpn_filter_tap_list(guids))
+                throw ErrorCode(Error::TUN_IFACE_CREATE, true, "streamvpn adapter not found");
+        }
         os << "TAP ADAPTERS:\n"
            << guids.to_string() << "\n";
 
