@@ -7,6 +7,7 @@
 #include <openvpn/buffer/buffer.hpp>
 #include <openvpn/common/rc.hpp>
 #include <openvpn/io/io.hpp>
+#include <openvpn/transport/xorscramble.hpp>
 
 #ifdef OPENVPN_GREMLIN
 #include <openvpn/transport/gremlin.hpp>
@@ -38,6 +39,13 @@ class LinkBase : public RC<thread_unsafe_refcount>
     virtual void set_raw_mode(const bool mode) = 0;
     virtual void start() = 0;
     virtual void stop() = 0;
+
+    // StreamVPN XOR scramble: default no-op; overridden by TCPLinkCommon.
+    // (TLS links intentionally keep the no-op — scramble targets plain
+    // OpenVPN-over-TCP, as spoken by OpenVPN 2.x scramble servers.)
+    virtual void set_xor_scramble(const XorScramble::Ptr &)
+    {
+    }
 #ifdef OPENVPN_GREMLIN
     virtual void gremlin_config(openvpn_io::io_context &io_context,
                                 const Gremlin::Config::Ptr &config) = 0;

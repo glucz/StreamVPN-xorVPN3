@@ -24,6 +24,7 @@
 #endif
 #include <openvpn/transport/client/transbase.hpp>
 #include <openvpn/transport/socket_protect.hpp>
+#include <openvpn/transport/xorscramble.hpp>
 #include <openvpn/client/remotelist.hpp>
 
 namespace openvpn::TCPTransport {
@@ -39,6 +40,8 @@ class ClientConfig : public TransportClientFactory
     SessionStats::Ptr stats;
 
     SocketProtect *socket_protect;
+
+    XorScramble::Ptr xor_scramble;
 
 #ifdef OPENVPN_TLS_LINK
     bool use_tls = false;
@@ -349,12 +352,15 @@ class Client : public TransportClient, AsyncResolvableTCP
                 }
                 else
 #endif
+                {
                     impl.reset(new LinkImpl(this,
                                             socket,
                                             0, // send_queue_max_size is unlimited because we regulate size in cliproto.hpp
                                             config->free_list_max_size,
                                             (*config->frame)[Frame::READ_LINK_TCP],
                                             config->stats));
+                    impl->set_xor_scramble(config->xor_scramble);
+                }
 
 #ifdef OPENVPN_GREMLIN
                 impl->gremlin_config(io_context, config->gremlin_config);

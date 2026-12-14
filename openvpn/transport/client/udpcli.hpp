@@ -24,6 +24,7 @@
 #include <openvpn/transport/udplink.hpp>
 #include <openvpn/transport/client/transbase.hpp>
 #include <openvpn/transport/socket_protect.hpp>
+#include <openvpn/transport/xorscramble.hpp>
 #include <openvpn/client/remotelist.hpp>
 
 namespace openvpn::UDPTransport {
@@ -41,6 +42,8 @@ class ClientConfig : public TransportClientFactory
     SessionStats::Ptr stats;
 
     SocketProtect *socket_protect;
+
+    XorScramble::Ptr xor_scramble;
 
 #ifdef OPENVPN_GREMLIN
     Gremlin::Config::Ptr gremlin_config;
@@ -310,6 +313,7 @@ class Client : public TransportClient, AsyncResolvableUDP
                                         socket,
                                         (*config->frame)[Frame::READ_LINK_UDP],
                                         config->stats));
+                impl->set_xor_scramble(config->xor_scramble);
 #ifdef OPENVPN_GREMLIN
                 impl->gremlin_config(io_context, config->gremlin_config);
 #endif

@@ -255,8 +255,15 @@ class ClientOptions : public RC<thread_unsafe_refcount>
                                                              !config.clientconf.enableNonPreferredDCAlgorithms,
                                                              config.clientconf.enableLegacyAlgorithms);
 
+        // StreamVPN XOR scramble: parse "scramble ..." (wire-compatible with
+        // OpenVPN 2.x scramble servers). The transform lives in the userspace transport
+        // path, so kernel data-channel offload must be disabled when active.
+        xor_scramble = XorScramble::maybe_parse(opt);
+        if (xor_scramble)
+            OPENVPN_LOG("XOR scramble enabled (method=" << static_cast<int>(xor_scramble->method_value()) << "); data channel offload disabled");
+
 #if (defined(ENABLE_KOVPN) || defined(ENABLE_OVPNDCO) || defined(ENABLE_OVPNDCOWIN)) && !defined(OPENVPN_FORCE_TUN_NULL) && !defined(OPENVPN_EXTERNAL_TUN_FACTORY)
-        if (config.clientconf.dco)
+        if (config.clientconf.dco && !xor_scramble)
 #if defined(USE_TUN_BUILDER)
             dco = DCOTransport::new_controller(config.builder);
 #else
@@ -1411,6 +1418,7 @@ class ClientOptions : public RC<thread_unsafe_refcount>
                 udpconf->stats = cli_stats;
                 udpconf->socket_protect = socket_protect;
                 udpconf->server_addr_float = server_addr_float;
+                udpconf->xor_scramble = xor_scramble;
 #ifdef OPENVPN_GREMLIN
                 udpconf->gremlin_config = gremlin_config;
 #endif
@@ -1428,6 +1436,7 @@ class ClientOptions : public RC<thread_unsafe_refcount>
                 tcpconf->frame = frame;
                 tcpconf->stats = cli_stats;
                 tcpconf->socket_protect = socket_protect;
+                tcpconf->xor_scramble = xor_scramble;
 #ifdef OPENVPN_TLS_LINK
                 if (transport_protocol.is_tls())
                     tcpconf->use_tls = true;
@@ -1446,6 +1455,8 @@ class ClientOptions : public RC<thread_unsafe_refcount>
     }
     // General client options.
     ClientConfigParsed clientconf;
+
+    XorScramble::Ptr xor_scramble; // StreamVPN XOR scramble (see xorscramble.hpp)
 
     Time now_; // current time
     StrongRandomAPI::Ptr rng;

@@ -22,6 +22,7 @@
 #include <openvpn/transport/tcplinkbase.hpp>
 #include <openvpn/transport/pktstream.hpp>
 #include <openvpn/transport/mutate.hpp>
+#include <openvpn/transport/xorscramble.hpp>
 
 #ifdef OPENVPN_GREMLIN
 #include <openvpn/transport/gremlin.hpp>
@@ -83,6 +84,15 @@ class LinkCommon : public LinkBase
     void set_mutate(const TransportMutateStream::Ptr &mutate_arg)
     {
         mutate = mutate_arg;
+    }
+
+    // StreamVPN XOR scramble: per-packet transform, applied in OpenVPN packet
+    // mode only — before prepend_size on send, after pktstream extraction on
+    // recv — so the 2-byte length prefix stays plaintext, matching servers
+    // that use the OpenVPN 2.x XOR scramble wire format (see xorscramble.hpp).
+    void set_xor_scramble(const XorScramble::Ptr &xs) override
+    {
+        xor_scramble = xs;
     }
 
     bool send_queue_empty() const
@@ -160,6 +170,8 @@ class LinkCommon : public LinkBase
         buf->swap(b);
         if (!is_raw_mode_write())
         {
+            if (xor_scramble)
+                xor_scramble->transform_send(*buf);
             OpenVPNPacketStream::prepend_size(*buf);
         }
         if (mutate)
@@ -411,6 +423,8 @@ class LinkCommon : public LinkBase
             if (pktstream.ready())
             {
                 pktstream.get(pkt);
+                if (xor_scramble)
+                    xor_scramble->transform_recv(pkt);
 #ifdef OPENVPN_GREMLIN
                 if (gremlin)
                     requeue = gremlin_recv(pkt);
@@ -464,6 +478,7 @@ class LinkCommon : public LinkBase
     Queue free_list; // recycled free buffers for send queue
     OpenVPNPacketStream pktstream;
     TransportMutateStream::Ptr mutate;
+    XorScramble::Ptr xor_scramble;
     bool raw_mode_read;
     bool raw_mode_write;
     bool halt = false;

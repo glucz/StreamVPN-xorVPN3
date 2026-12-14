@@ -22,6 +22,7 @@
 #include <openvpn/common/rc.hpp>
 #include <openvpn/frame/frame.hpp>
 #include <openvpn/log/sessionstats.hpp>
+#include <openvpn/transport/xorscramble.hpp>
 
 #ifdef OPENVPN_GREMLIN
 #include <openvpn/transport/gremlin.hpp>
@@ -83,10 +84,30 @@ class UDPLink : public RC<thread_unsafe_refcount>
     }
 #endif
 
+    // StreamVPN XOR scramble: install per-packet transform (see xorscramble.hpp)
+    void set_xor_scramble(const XorScramble::Ptr &xs)
+    {
+        xor_scramble = xs;
+    }
+
     // Returns 0 on success, or a system error code on error.
     // May also return SEND_PARTIAL or SEND_SOCKET_HALTED.
     int send(const Buffer &buf, const AsioEndpoint *endpoint)
     {
+        if (xor_scramble)
+        {
+            // transform operates in place; preserve caller's buffer
+            BufferAllocated scrambled(buf);
+            xor_scramble->transform_send(scrambled);
+#ifdef OPENVPN_GREMLIN
+            if (gremlin)
+            {
+                gremlin_send(scrambled, endpoint);
+                return 0;
+            }
+#endif
+            return do_send(scrambled, endpoint);
+        }
 #ifdef OPENVPN_GREMLIN
         if (gremlin)
         {
@@ -153,6 +174,8 @@ class UDPLink : public RC<thread_unsafe_refcount>
                 {
                     OPENVPN_LOG_UDPLINK_VERBOSE("UDP[" << bytes_recvd << "] from " << pfp->sender_endpoint);
                     pfp->buf.set_size(bytes_recvd);
+                    if (xor_scramble)
+                        xor_scramble->transform_recv(pfp->buf);
                     stats->inc_stat(SessionStats::BYTES_IN, bytes_recvd);
                     stats->inc_stat(SessionStats::PACKETS_IN, 1);
 #ifdef OPENVPN_GREMLIN
@@ -231,6 +254,7 @@ class UDPLink : public RC<thread_unsafe_refcount>
     ReadHandler read_handler;
     Frame::Context frame_context;
     SessionStats::Ptr stats;
+    XorScramble::Ptr xor_scramble;
 
 #ifdef OPENVPN_GREMLIN
     std::unique_ptr<Gremlin::SendRecvQueue> gremlin;
