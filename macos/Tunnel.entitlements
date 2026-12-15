@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- The OpenVPN packet tunnel, as a system extension (Developer ID builds
+	     can't use app extensions). Enable "Network Extensions" on the
+	     com.streamvpn.tunnel App ID. NEMachServiceName in Tunnel/Info.plist
+	     must start with this app group, or macOS refuses the extension. -->
+	<key>com.apple.developer.networking.networkextension</key>
+	<array>
+		<string>$(STREAMVPN_TUNNEL_ENTITLEMENT)</string>
+	</array>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>$(TeamIdentifierPrefix)com.streamvpn</string>
+	</array>
+</dict>
+</plist>
