@@ -1,6 +1,6 @@
 # Building the StreamVPN tunnel service
 
-These are the steps used for StreamVPN Pro 26.12.5.
+These are the steps used for StreamVPN Pro 26.12.11.
 
 ## Tools
 
@@ -36,7 +36,7 @@ C:\vcpkg\bootstrap-vcpkg.bat
 cmake -S service -B service\build -G "Visual Studio 17 2022" -A x64 `
   -DCMAKE_TOOLCHAIN_FILE=C:\vcpkg\scripts\buildsystems\vcpkg.cmake `
   -DVCPKG_TARGET_TRIPLET=x64-windows `
-  "-DSTREAMVPN_VERSION=26.12.5"   # quoted: PowerShell splits it at the dots otherwise
+  "-DSTREAMVPN_VERSION=26.12.11"   # quoted: PowerShell splits it at the dots otherwise
 cmake --build service\build --config Release
 ```
 

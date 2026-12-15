@@ -28,6 +28,11 @@ class EngineBridge {
   // before run() makes run() return "stopped before start".
   void stop();
 
+  // 04-11: stop() from a separate, detached thread. For use inside the engine's
+  // own event callback (calling into the engine from it is not allowed). Does
+  // nothing if the bridge is gone by then.
+  void stopAsync();
+
   // Assigned VPN IPv4 of the running session ("" before CONNECTED or after the
   // session ended). Safe to call from the event callback.
   std::string vpnIp4();

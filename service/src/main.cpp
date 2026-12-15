@@ -2,6 +2,7 @@
 //   --console          run in the foreground (development; Ctrl+C stops cleanly)
 //   --install-adapter  installer only: stage the TAP driver + create our adapter
 //   --remove-adapter   installer only: remove our adapter
+//   --purge-data       installer only (full uninstall): delete logs and profiles
 //   (no args)          run under the Windows Service Control Manager
 //
 // Security posture (see docs/TUNNEL-SERVICE.md + 04-01-AUDIT.md):
@@ -88,6 +89,32 @@ int adapterCommand(bool install) {
       "installer", std::string(install ? "install-adapter" : "remove-adapter") +
                        (e ? " FAILED: " : " ok: ") + detail);
   return static_cast<int>(e);
+}
+
+// 04-09 (I2): full uninstall only (the MSI runs it as SYSTEM with the same
+// condition as --remove-adapter, never during an upgrade). Deletes what the
+// service wrote at runtime: logs (incl. rotations), console.out and the stored
+// profiles (private keys). Only plain files directly in these two folders of the
+// install dir; never recursive, never a path from the caller. Always returns 0:
+// a leftover file must not fail an uninstall.
+int purgeData() {
+  const std::wstring dir = installDir();
+  auto purge = [](const std::wstring& folder, const std::wstring& pattern) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((folder + L"\\" + pattern).c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+      const std::wstring p = folder + L"\\" + fd.cFileName;
+      SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+      DeleteFileW(p.c_str());
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+  };
+  purge(dir, L"*.log");
+  purge(dir, L"console.out");
+  purge(dir + L"\\profiles", L"*");
+  return 0;
 }
 
 // --- LastPid: who might have left NRPT rules behind (AC-2) ---
@@ -256,6 +283,7 @@ int wmain(int argc, wchar_t** argv) {
 
   if (argc > 1 && std::wstring(argv[1]) == L"--install-adapter") return adapterCommand(true);
   if (argc > 1 && std::wstring(argv[1]) == L"--remove-adapter") return adapterCommand(false);
+  if (argc > 1 && std::wstring(argv[1]) == L"--purge-data") return purgeData();
 
   g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);  // manual reset
   if (!g_stopEvent) return 1;

@@ -18,6 +18,7 @@ add_executable(streamvpn-tunnel
   src/engine_bridge.cpp        # the single OpenVPN3 engine TU
   src/adapter_setup.cpp        # installer-only: TAP driver + adapter provisioning
   src/kill_switch.cpp          # 04-08: own dynamic WFP block (off unless the app asks)
+  src/dns_direct.cpp           # 04-11: server lookup from the service while blocked
   src/version.rc
   # external-PKI helper (as ovpncli links it); harmless even though we refuse external PKI
   ${CORE_DIR}/openvpn/openssl/xkey/xkey_helper.c
@@ -44,7 +45,14 @@ target_compile_definitions(streamvpn-tunnel PRIVATE
 
 add_core_dependencies(streamvpn-tunnel)   # asio/lz4/fmt/ssl + Windows libs + defines
 target_link_libraries(streamvpn-tunnel JsonCpp::JsonCpp setupapi newdev wintrust cfgmgr32 version
-  fwpuclnt iphlpapi rpcrt4 ws2_32)
+  fwpuclnt iphlpapi rpcrt4 ws2_32 bcrypt)
+
+# 04-11: offline test of the DNS reply parser and name validation (no network,
+# no elevation). Not installed. Run: build\<cfg>\dns_direct_test.exe
+add_executable(dns_direct_test tests/dns_direct_test.cpp src/dns_direct.cpp src/kill_switch.cpp)
+target_include_directories(dns_direct_test PRIVATE src)
+target_compile_definitions(dns_direct_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(dns_direct_test fwpuclnt iphlpapi rpcrt4 ws2_32 bcrypt)
 
 # TAP_WIN_COMPONENT_ID comes from the core (tap0901, community tap-windows6). The
 # installer ships that driver and creates our own adapter (src/adapter_setup.cpp).

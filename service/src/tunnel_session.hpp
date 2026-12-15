@@ -37,8 +37,13 @@ class TunnelSession {
   // `cancelled` between slow steps. Returns false + a message to fail the connect.
   using PrepareCb =
       std::function<bool(const std::function<bool()>& cancelled, std::string& err)>;
+  // 04-11: runs on the engine thread at every CONNECTED, BEFORE the Connected
+  // status is emitted (the kill switch arms here). Keep it short. Returning
+  // false ends the session: Error(err) is emitted once and the engine stopped.
+  using ConnectedCb = std::function<bool(std::string& err)>;
 
-  TunnelSession(StatusCb on_status, LogCb on_log, PrepareCb prepare = {});
+  TunnelSession(StatusCb on_status, LogCb on_log, PrepareCb prepare = {},
+                ConnectedCb on_connected = {});
   ~TunnelSession();
 
   // Single active session (AC-8). Returns false if already connecting/connected.
@@ -46,8 +51,13 @@ class TunnelSession {
   void disconnect();  // idempotent; emits Disconnected
   State state() const;
   SessionInfo info() const;  // for the `status` reply
+  // 04-11: the server the engine last contacted in this session, from its log
+  // ("Contacting 1.2.3.4:443 via UDP" -> "1.2.3.4:443 UDP"); "" if none yet.
+  // For audit lines only (not a secret).
+  std::string lastServer() const;
 
  private:
+  void noteServer(const std::string& line);
   void stopAndJoinLocked();  // caller holds life_m_
 #ifdef ENGINE_EMBEDDED
   void runEngine(std::string config, std::shared_ptr<EngineBridge> bridge);
@@ -59,10 +69,12 @@ class TunnelSession {
   StatusCb on_status_;
   LogCb on_log_;
   PrepareCb prepare_;
+  ConnectedCb on_connected_;
   std::mutex life_m_;   // serializes connect/disconnect (incl. destructor)
   mutable std::mutex m_;  // guards the fields below
   State state_ = State::Disconnected;
   SessionInfo info_;  // cleared whenever state_ leaves Connected
+  std::string last_server_;  // cleared on connect
   bool stop_ = false;
   std::shared_ptr<EngineBridge> bridge_;  // the running engine, if any
   std::thread worker_;  // touched only under life_m_

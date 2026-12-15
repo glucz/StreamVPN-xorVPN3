@@ -24,6 +24,8 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
+#include <atomic>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -40,12 +42,17 @@ struct ServerAddr {
 // (one line per resolved address, at most 8 per host). Returns the new config
 // and fills `addrs`. Hosts that are already addresses are kept. Fails (false +
 // err) when no remote resolves.
-// `cache` keeps the last addresses per host name: while the kill switch blocks
-// (VPN down) the system resolver cannot be reached, and a reconnect to a server
-// already looked up in this session uses the remembered addresses.
+// `cache` keeps the last addresses per host name for this session.
+// `blocked` (04-11): the kill switch is engaged and the tunnel is down. The
+// system resolver cannot be reached then (GetAddrInfoW would wait ~12 s), so
+// the service asks the DNS servers itself (dns_direct.hpp, never through our
+// VPN adapter `vpnAdapterGuid`), then falls back to the cache. `note` receives
+// one audit line per looked-up name (host names and DNS server addresses only).
 bool pinRemotes(const std::string& config, std::string& out,
                 std::vector<ServerAddr>& addrs, std::string& err,
-                std::map<std::string, std::vector<ServerAddr>>& cache);
+                std::map<std::string, std::vector<ServerAddr>>& cache, bool blocked = false,
+                const std::string& vpnAdapterGuid = {},
+                const std::function<void(const std::string&)>& note = {});
 
 class KillSwitch {
  public:
@@ -60,12 +67,15 @@ class KillSwitch {
   bool engage(const std::string& adapterGuid, const std::vector<ServerAddr>& servers,
               std::string& err);
   void disengage();  // closes the dynamic session: all filters go at once
-  bool engaged() const { return engine_ != nullptr; }
+  // Safe to read from any thread (04-11: the block is engaged on the engine
+  // thread at the first successful connection; the pipe thread reports it).
+  bool engaged() const { return on_.load(); }
 
  private:
   bool addServerPermits(const std::vector<ServerAddr>& servers, std::string& err);
 
   HANDLE engine_ = nullptr;
+  std::atomic<bool> on_{false};  // true exactly while a complete filter set is in place
   std::vector<ServerAddr> permitted_;
 };
 

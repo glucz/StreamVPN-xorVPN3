@@ -504,17 +504,24 @@ void PipeServer::serveClient(HANDLE pipe, HANDLE stopEvent) {
   AuditLog& audit = audit_;
 
   // 04-08 kill switch. Declared before the session, so it is destroyed AFTER
-  // the session (engine stopped first, then the block lifted). Engaged on the
-  // worker (needs the adapter), lifted on disconnect / wipe / client gone.
-  // Never touched concurrently: the pipe thread changes it only after the
-  // worker has been joined (session.disconnect) or before it starts.
+  // the session (engine stopped first, then the block lifted). Lifted on
+  // disconnect / wipe / client gone.
+  // 04-11: ARMED only at the first successful connection of the session (owner
+  // rule): a failed first attempt never blocks. Armed == engaged; it stays
+  // through drops and server changes until one of the lift paths. Engaged on
+  // the worker (engine thread, at CONNECTED); prepare only adds permits for a
+  // new server while already engaged. The pipe thread changes it only after the
+  // worker has been joined (session.disconnect) or before it starts, and reads
+  // engaged() (atomic) at any time.
   KillSwitch killSwitch;
   bool ksWanted = false;
   std::vector<ServerAddr> ksServers;
   std::map<std::string, std::vector<ServerAddr>> ksLookups;  // per host, this session
+  std::mutex ksGuidM;
+  std::string ksGuid;  // our adapter, from the last prepare (worker writes, pipe reads)
 
   TunnelSession::PrepareCb prepare =
-      [installDir, &audit, who, &killSwitch, &ksWanted, &ksServers](
+      [installDir, &audit, who, &killSwitch, &ksWanted, &ksServers, &ksGuidM, &ksGuid](
           const std::function<bool()>& cancelled, std::string& err) {
         std::string guid, detail;
         const AdapterStatus st = ensureOurAdapter(installDir, cancelled, guid, detail);
@@ -536,15 +543,22 @@ void PipeServer::serveClient(HANDLE pipe, HANDLE stopEvent) {
 #ifdef ENGINE_EMBEDDED
         EngineBridge::setPreferredAdapter(guid);
 #endif
+        {
+          std::lock_guard<std::mutex> lk(ksGuidM);
+          ksGuid = guid;
+        }
         if (ksWanted) {
-          const bool was = killSwitch.engaged();
-          std::string kerr;
-          if (!killSwitch.engage(guid, ksServers, kerr)) {
-            audit.record(who, "kill switch FAILED: " + kerr);
-            err = "kill switch failed";
-            return false;
+          // 04-11: a fresh session is NOT blocked here (it arms at the first
+          // CONNECTED). An armed session changing servers keeps the block and
+          // only permits the new server's addresses, with no gap.
+          if (killSwitch.engaged()) {
+            std::string kerr;
+            if (!killSwitch.engage(guid, ksServers, kerr)) {
+              audit.record(who, "kill switch FAILED: " + kerr);
+              err = "kill switch failed";
+              return false;
+            }
           }
-          if (!was) audit.record(who, "kill switch on (connect)");
         } else if (killSwitch.engaged()) {
           killSwitch.disengage();
           audit.record(who, "kill switch off (setting turned off)");
@@ -552,6 +566,30 @@ void PipeServer::serveClient(HANDLE pipe, HANDLE stopEvent) {
         return true;
       };
 
+  // 04-11: arming. Runs on the engine thread at every CONNECTED, before the
+  // status is queued, so the "connected" line already carries blocking: true.
+  // One WFP transaction, nothing slow (keeps the engine's timing intact).
+  TunnelSession::ConnectedCb armOnConnected =
+      [&audit, who, &killSwitch, &ksWanted, &ksServers, &ksGuidM, &ksGuid](std::string& err) {
+        if (!ksWanted || killSwitch.engaged()) return true;  // off, or armed already
+        std::string guid;
+        {
+          std::lock_guard<std::mutex> lk(ksGuidM);
+          guid = ksGuid;
+        }
+        std::string kerr;
+        if (!killSwitch.engage(guid, ksServers, kerr)) {
+          audit.record(who, "kill switch FAILED: " + kerr);
+          err = "kill switch failed";
+          return false;
+        }
+        audit.record(who, "kill switch on (first connection)");
+        return true;
+      };
+
+  // Set right after construction; the status callback only reads it (the
+  // session cannot be named inside its own initializer).
+  std::atomic<TunnelSession*> sessionPtr{nullptr};
   TunnelSession session(
       [&](State st, const std::string& m, const SessionInfo& info) {
         outq.push(statusJson(st, m, info, killSwitch.engaged()));
@@ -559,13 +597,19 @@ void PipeServer::serveClient(HANDLE pipe, HANDLE stopEvent) {
         // terminal errors with reason, for post-incident reconstruction.
         if (st == State::Connected)
           audit_.record(who, "session connected: " + m);
-        else if (st == State::Error)
-          audit_.record(who, "session error: " + m);
+        else if (st == State::Error) {
+          // 04-11 (AC-6): name the server address the engine was contacting.
+          // Audit only; the app gets the unchanged message (it maps it to text).
+          TunnelSession* const sp = sessionPtr.load();
+          const std::string srv = sp ? sp->lastServer() : std::string();
+          audit_.record(who, "session error: " + m + (srv.empty() ? "" : " (server " + srv + ")"));
+        }
         else if (st == State::Connecting && m == "reconnecting")
           audit_.record(who, "session reconnecting");
       },
       [&](const std::string& l) { outq.push(logJson(l), /*droppable=*/true); },
-      prepare);
+      prepare, armOnConnected);
+  sessionPtr = &session;
 
   // Handles one command line. Any exception (bad JSON types, etc.) is answered
   // with "malformed message" by the caller; the service keeps running (S2).
@@ -593,17 +637,27 @@ void PipeServer::serveClient(HANDLE pipe, HANDLE stopEvent) {
         audit_.record(who, "connect REJECTED id=" + id + " (" + pr.reason + ")");
         return;
       }
-      // 04-08: with the kill switch the server names are resolved now, while
-      // the internet is open, and the engine gets the addresses (kill_switch.hpp).
+      // 04-08: with the kill switch the server names are resolved now and the
+      // engine gets the addresses (kill_switch.hpp), so a reconnect under the
+      // block never needs the system resolver.
+      // 04-11: when already blocked (armed session, tunnel down) the service
+      // asks the DNS servers itself (dns_direct.hpp) instead of the blocked
+      // system resolver.
       std::string config = pr.config;
       ksWanted = boolField(cmd, "killSwitch");
       if (ksWanted) {
         std::vector<ServerAddr> addrs;
         std::string perr;
-        if (!pinRemotes(pr.config, config, addrs, perr, ksLookups)) {
-          // Blocked already (VPN down): names cannot be looked up; the customer
+        const bool blocked = killSwitch.engaged();
+        std::string guid;
+        {
+          std::lock_guard<std::mutex> lk(ksGuidM);
+          guid = ksGuid;
+        }
+        if (!pinRemotes(pr.config, config, addrs, perr, ksLookups, blocked, guid,
+                        [&](const std::string& s) { audit_.record(who, s); })) {
+          // Nothing found, not even in this session's lookups: the customer
           // turns the internet back on first (the app shows the button).
-          const bool blocked = killSwitch.engaged();
           outq.push(errorJson(blocked ? "kill switch blocks lookup" : perr, blocked));
           audit_.record(who, "connect failed id=" + id + " (" + perr + ")");
           return;
@@ -635,6 +689,7 @@ void PipeServer::serveClient(HANDLE pipe, HANDLE stopEvent) {
         killSwitch.disengage();
         audit_.record(who, "kill switch off (sign-out)");
       }
+      ksLookups.clear();
       const int n = guard_.wipeAll();
       outq.push(statusJson(State::Disconnected, ""));
       audit_.record(who, "wipe profiles (" + std::to_string(n) + ")");
@@ -648,6 +703,7 @@ void PipeServer::serveClient(HANDLE pipe, HANDLE stopEvent) {
         audit_.record(who, "kill switch off (disconnect)");
         outq.push(statusJson(State::Disconnected, ""));  // tells the app the block is gone
       }
+      if (!switching) ksLookups.clear();  // 04-11: the next connect is a new, unarmed session
       audit_.record(who, switching ? "disconnect (switching server)" : "disconnect");
     } else if (c == "status") {
       outq.push(statusJson(session.state(), "", session.info(), killSwitch.engaged()));

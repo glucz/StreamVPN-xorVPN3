@@ -25,7 +25,7 @@ BEGIN
       VALUE "FileDescription", "StreamVPN Pro tunnel service"
       VALUE "FileVersion", SVPN_VSTR
       VALUE "InternalName", "streamvpn-tunnel"
-      VALUE "LegalCopyright", "Copyright (C) 2021-2026 My Expat Network Limited and StreamVPN VPN Solutions LLC"
+      VALUE "LegalCopyright", "Copyright (C) 2021-2026 My Expat Network Limited"
       VALUE "OriginalFilename", "streamvpn-tunnel.exe"
       VALUE "ProductName", "StreamVPN Pro"
       VALUE "ProductVersion", SVPN_VSTR

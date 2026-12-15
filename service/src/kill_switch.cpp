@@ -1,5 +1,7 @@
 #include "kill_switch.hpp"
 
+#include "dns_direct.hpp"
+
 #include <fwpmu.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
@@ -90,7 +92,12 @@ bool ServerAddr::operator==(const ServerAddr& o) const {
 }
 
 bool pinRemotes(const std::string& config, std::string& out, std::vector<ServerAddr>& addrs,
-                std::string& err, std::map<std::string, std::vector<ServerAddr>>& cache) {
+                std::string& err, std::map<std::string, std::vector<ServerAddr>>& cache,
+                bool blocked, const std::string& vpnAdapterGuid,
+                const std::function<void(const std::string&)>& note) {
+  auto say = [&](const std::string& s) {
+    if (note) note(s);
+  };
   std::istringstream in(config);
   std::ostringstream res;
   std::string line;
@@ -113,6 +120,22 @@ bool pinRemotes(const std::string& config, std::string& out, std::vector<ServerA
     ServerAddr lit;
     if (parseLiteral(host, lit)) {
       found.push_back(lit);
+    } else if (blocked) {
+      // 04-11: the system resolver is behind the block; ask the DNS servers from
+      // this process (permitted), then fall back to this session's lookups.
+      std::string detail;
+      if (resolveDirect(host, vpnAdapterGuid, found, detail)) {
+        cache[host] = found;
+        say("lookup " + host + " direct: " + std::to_string(found.size()) + " address(es) via " +
+            detail);
+      } else {
+        say("lookup " + host + " direct: failed (" + detail + ")");
+        const auto it = cache.find(host);
+        if (it != cache.end()) {
+          found = it->second;
+          say("lookup " + host + ": cached");
+        }
+      }
     } else {
       ADDRINFOW hints = {};
       hints.ai_family = AF_UNSPEC;
@@ -138,7 +161,10 @@ bool pinRemotes(const std::string& config, std::string& out, std::vector<ServerA
       }
       if (found.empty()) {
         const auto it = cache.find(host);
-        if (it != cache.end()) found = it->second;  // blocked: reuse this session's lookup
+        if (it != cache.end()) {
+          found = it->second;  // resolver failed: reuse this session's lookup
+          say("lookup " + host + ": cached");
+        }
       } else {
         cache[host] = found;
       }
@@ -161,6 +187,7 @@ bool pinRemotes(const std::string& config, std::string& out, std::vector<ServerA
 KillSwitch::~KillSwitch() { disengage(); }
 
 void KillSwitch::disengage() {
+  on_ = false;
   if (engine_) {
     FwpmEngineClose0(engine_);  // dynamic session: every filter is removed
     engine_ = nullptr;
@@ -364,6 +391,7 @@ bool KillSwitch::engage(const std::string& adapterGuid, const std::vector<Server
     FwpmTransactionAbort0(engine_);
   }
   if (!ok) disengage();  // never a half filter set
+  else on_ = true;
   return ok;
 }
 

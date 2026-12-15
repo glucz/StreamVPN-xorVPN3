@@ -32,10 +32,33 @@ bool isReconnectEvent(const std::string& n) {
 
 namespace svpn {
 
-TunnelSession::TunnelSession(StatusCb on_status, LogCb on_log, PrepareCb prepare)
+TunnelSession::TunnelSession(StatusCb on_status, LogCb on_log, PrepareCb prepare,
+                             ConnectedCb on_connected)
     : on_status_(std::move(on_status)),
       on_log_(std::move(on_log)),
-      prepare_(std::move(prepare)) {}
+      prepare_(std::move(prepare)),
+      on_connected_(std::move(on_connected)) {}
+
+std::string TunnelSession::lastServer() const {
+  std::lock_guard<std::mutex> lk(m_);
+  return last_server_;
+}
+
+// "Contacting 1.2.3.4:443 via UDP" (engine log) -> "1.2.3.4:443 UDP".
+void TunnelSession::noteServer(const std::string& line) {
+  static const std::string kTag = "Contacting ";
+  const size_t at = line.find(kTag);
+  if (at == std::string::npos) return;
+  std::string rest = line.substr(at + kTag.size());
+  while (!rest.empty() && (rest.back() == '\r' || rest.back() == '\n' || rest.back() == ' '))
+    rest.pop_back();
+  const size_t via = rest.find(" via ");
+  std::string s = via == std::string::npos ? rest : rest.substr(0, via) + " " + rest.substr(via + 5);
+  if (s.empty()) return;
+  if (s.size() > 96) s.resize(96);
+  std::lock_guard<std::mutex> lk(m_);
+  last_server_ = s;
+}
 
 TunnelSession::~TunnelSession() { disconnect(); }
 
@@ -92,6 +115,7 @@ bool TunnelSession::connect(const std::string& config) {
     std::lock_guard<std::mutex> lk(m_);
     state_ = State::Connecting;
     info_ = {};
+    last_server_.clear();
     stop_ = false;
 #ifdef ENGINE_EMBEDDED
     bridge_ = bridge;  // visible to disconnect() BEFORE the worker runs (S5)
@@ -158,10 +182,15 @@ void TunnelSession::runEngine(std::string config, std::shared_ptr<EngineBridge> 
   }
 
   bool fatalSurfaced = false;  // a terminal error status was already emitted
+  bool armFailed = false;      // 04-11: on_connected_ refused; the engine is stopping
   const std::string err = bridge->run(
       config,
-      [this, &fatalSurfaced, &bridge](const std::string& name, bool error, bool fatal,
-                                      const std::string& info) {
+      [this, &fatalSurfaced, &armFailed, &bridge](const std::string& name, bool error,
+                                                  bool fatal, const std::string& info) {
+        if (armFailed) {  // the error was reported once; the rest is the stop
+          on_log_("EVENT: " + name + (info.empty() ? "" : " " + info));
+          return;
+        }
         if (error && fatal) {
           { std::lock_guard<std::mutex> lk(m_); state_ = State::Error; info_ = {}; }
           fatalSurfaced = true;
@@ -170,6 +199,21 @@ void TunnelSession::runEngine(std::string config, std::shared_ptr<EngineBridge> 
           // S3: non-fatal — the engine reconnects by itself.
           enterReconnecting(name + (info.empty() ? "" : ": " + info));
         } else if (name == "CONNECTED") {
+          // 04-11: the kill switch arms here, before "connected" is reported.
+          // If that fails the session ends with the error (never a "Protected"
+          // without the protection the customer asked for).
+          if (on_connected_) {
+            std::string cerr;
+            if (!on_connected_(cerr)) {
+              { std::lock_guard<std::mutex> lk(m_); state_ = State::Error; info_ = {}; }
+              fatalSurfaced = true;
+              armFailed = true;
+              on_status_(State::Error, cerr, {});
+              on_log_("EVENT: CONNECTED, then stopped: " + cerr);
+              bridge->stopAsync();  // never call into the engine from its own callback
+              return;
+            }
+          }
           // First connect or the end of a reconnect: the IP may change, the
           // connect time is refreshed with it.
           const SessionInfo si{bridge->vpnIp4(), utcNowIso()};
@@ -182,7 +226,10 @@ void TunnelSession::runEngine(std::string config, std::shared_ptr<EngineBridge> 
         }
         on_log_("EVENT: " + name + (info.empty() ? "" : " " + info));
       },
-      [this](const std::string& line) { on_log_(line); });
+      [this](const std::string& line) {
+        noteServer(line);
+        on_log_(line);
+      });
 
   // AC-7 fail-safe: the engine loop only returns on a fatal error, a clean
   // server-side end, or our own stop(). If the app did NOT request the stop and

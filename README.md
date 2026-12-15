@@ -1,7 +1,7 @@
 # StreamVPN xorVPN3: VPN engine, Windows tunnel service and Mac tunnel
 
 This repository is the **corresponding source** for the VPN engine shipped in
-**StreamVPN Pro 26.12.5 for Windows** and in the direct-download **StreamVPN
+**StreamVPN Pro 26.12.11 for Windows** and in the direct-download **StreamVPN
 for Mac** (4.0 and later). It holds everything the Windows
 `streamvpn-tunnel.exe` service and the Mac StreamVPN Tunnel system extension
 are built from:
@@ -14,7 +14,7 @@ are built from:
 | `macos/` | The StreamVPN Tunnel for Mac: a packet tunnel system extension that runs OpenVPN 3, and the script that builds its engine (OpenVPN 3 at the same commit with the XOR scramble patch). See `macos/README.md` | AGPL-3.0-only |
 
 The full licence text is in `LICENSE`. Copyright © 2021–2026 My Expat Network
-Limited and StreamVPN VPN Solutions LLC for the StreamVPN changes, the service and the Mac tunnel;
+Limited for the StreamVPN changes, the service and the Mac tunnel;
 OpenVPN 3 remains copyright its authors.
 
 ## The StreamVPN changes to OpenVPN 3

@@ -226,6 +226,17 @@ void EngineBridge::stop() {
   if (impl_->client) impl_->client->stop();
 }
 
+void EngineBridge::stopAsync() {
+  std::weak_ptr<Impl> weakImpl = impl_;
+  std::thread([weakImpl] {
+    if (auto impl = weakImpl.lock()) {
+      std::lock_guard<std::mutex> lk(impl->m);
+      impl->stop_requested = true;
+      if (impl->client) impl->client->stop();
+    }
+  }).detach();
+}
+
 std::string EngineBridge::vpnIp4() {
   std::lock_guard<std::mutex> lk(impl_->m);
   // The engine stores the CONNECTED event before it calls event(), so this is
